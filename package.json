@@ -1,0 +1,13 @@
+{
+  "name": "flight-radar",
+  "version": "1.0.0",
+  "description": "Simple local web app to track flights near you using the OpenSky Network REST API",
+  "main": "server.js",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2"
+  }
+}

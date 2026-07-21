@@ -1,0 +1,13 @@
+services:
+  flight-radar:
+    build: .
+    container_name: flight-radar
+    ports:
+      - "3000:3000"
+    environment:
+      # Optional: add OpenSky API client credentials for a larger request quota.
+      # Get them at https://opensky-network.org (My Account -> API Client).
+      # Leave blank to use anonymous (limited) access.
+      - OPENSKY_CLIENT_ID=${OPENSKY_CLIENT_ID:-}
+      - OPENSKY_CLIENT_SECRET=${OPENSKY_CLIENT_SECRET:-}
+    restart: unless-stopped

@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Flight Radar — flights near you</title>
+    <link
+      rel="stylesheet"
+      href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+      crossorigin=""
+    />
+    <style>
+      :root {
+        color-scheme: dark;
+        --panel: rgba(20, 24, 33, 0.92);
+      }
+      * { box-sizing: border-box; }
+      html, body { height: 100%; margin: 0; }
+      body {
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        background: #0b0e14;
+        color: #e6e9ef;
+      }
+      #map { position: absolute; inset: 0; z-index: 0; }
+      #panel {
+        position: absolute;
+        top: 12px;
+        left: 12px;
+        z-index: 1000;
+        background: var(--panel);
+        border: 1px solid #2a3242;
+        border-radius: 12px;
+        padding: 14px 16px;
+        width: 260px;
+        backdrop-filter: blur(6px);
+        box-shadow: 0 8px 30px rgba(0, 0, 0, 0.4);
+      }
+      #panel h1 { font-size: 16px; margin: 0 0 10px; }
+      .row { display: flex; align-items: center; justify-content: space-between; margin: 8px 0; font-size: 13px; }
+      .row label { color: #9aa4b2; }
+      input[type="range"] { width: 120px; }
+      button {
+        width: 100%;
+        margin-top: 6px;
+        padding: 8px 10px;
+        border: 0;
+        border-radius: 8px;
+        background: #3b82f6;
+        color: white;
+        font-size: 13px;
+        cursor: pointer;
+      }
+      button:hover { background: #2f6fe0; }
+      #status { font-size: 12px; color: #9aa4b2; margin-top: 8px; min-height: 16px; }
+      #usage { font-size: 11px; color: #7c8698; margin-top: 6px; border-top: 1px solid #2a3242; padding-top: 6px; }
+      #usage .warn { color: #f59e0b; }
+      #usage .bad { color: #ef4444; }
+      .plane {
+        font-size: 22px;
+        line-height: 22px;
+        text-shadow: 0 0 3px #000;
+        transform-origin: center;
+      }
+      .leaflet-popup-content { font-size: 13px; }
+      .leaflet-popup-content b { color: #1a1a1a; }
+    </style>
+  </head>
+  <body>
+    <div id="map"></div>
+    <div id="panel">
+      <h1>✈️ Flight Radar</h1>
+      <div class="row">
+        <label for="radius">Radius</label>
+        <span><span id="radiusVal">100</span> km</span>
+      </div>
+      <input id="radius" type="range" min="20" max="250" step="10" value="100" style="width:100%" />
+      <div class="row">
+        <label>Auto-refresh</label>
+        <input id="auto" type="checkbox" checked />
+      </div>
+      <button id="locate">Use my location</button>
+      <div id="status">Locating you…</div>
+      <div id="usage" title="OpenSky daily credit balance + calls this session"></div>
+    </div>
+
+    <script
+      src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+      integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+      crossorigin=""
+    ></script>
+    <script>
+      const statusEl = document.getElementById("status");
+      const usageEl = document.getElementById("usage");
+
+      function renderUsage(u) {
+        if (!u) return;
+        const mode = u.authenticated ? "authenticated" : "anonymous";
+        let creditClass = "";
+        let creditTxt = "—";
+        if (u.remaining != null) {
+          creditTxt = `${u.remaining.toLocaleString()} / ~${u.dailyLimit.toLocaleString()}`;
+          if (u.remaining <= 20) creditClass = "bad";
+          else if (u.remaining <= 75) creditClass = "warn";
+        }
+        usageEl.innerHTML =
+          `Credits left today (<b>${mode}</b>): <span class="${creditClass}">${creditTxt}</span><br/>` +
+          `Session: ${u.upstreamRequests} API call${u.upstreamRequests === 1 ? "" : "s"}` +
+          `, ${u.servedFromCache} from cache`;
+      }
+      const radiusEl = document.getElementById("radius");
+      const radiusVal = document.getElementById("radiusVal");
+      const autoEl = document.getElementById("auto");
+
+      let map, meMarker, radiusCircle;
+      const planeMarkers = new Map(); // icao24 -> marker
+      let center = { lat: 40.6413, lon: -73.7781 }; // default: JFK, updated on locate
+      let timer = null;
+
+      function initMap() {
+        map = L.map("map").setView([center.lat, center.lon], 9);
+        L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", {
+          attribution:
+            '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a> — flight data © OpenSky Network',
+          maxZoom: 19,
+        }).addTo(map);
+      }
+
+      function planeIcon(heading) {
+        return L.divIcon({
+          className: "",
+          html: `<div class="plane" style="transform: rotate(${(heading || 0) - 45}deg)">✈️</div>`,
+          iconSize: [22, 22],
+          iconAnchor: [11, 11],
+        });
+      }
+
+      function fmtAlt(m) {
+        if (m == null) return "—";
+        return `${Math.round(m).toLocaleString()} m (${Math.round(m * 3.281).toLocaleString()} ft)`;
+      }
+      function fmtSpeed(ms) {
+        if (ms == null) return "—";
+        return `${Math.round(ms * 3.6)} km/h (${Math.round(ms * 1.944)} kt)`;
+      }
+
+      function updateMe() {
+        const pos = [center.lat, center.lon];
+        if (!meMarker) {
+          meMarker = L.circleMarker(pos, {
+            radius: 6,
+            color: "#3b82f6",
+            fillColor: "#3b82f6",
+            fillOpacity: 1,
+          })
+            .addTo(map)
+            .bindPopup("You are here");
+        } else {
+          meMarker.setLatLng(pos);
+        }
+        const r = Number(radiusEl.value) * 1000;
+        if (!radiusCircle) {
+          radiusCircle = L.circle(pos, { radius: r, color: "#3b82f6", weight: 1, fillOpacity: 0.05 }).addTo(map);
+        } else {
+          radiusCircle.setLatLng(pos).setRadius(r);
+        }
+      }
+
+      async function refresh() {
+        statusEl.textContent = "Fetching flights…";
+        try {
+          const url = `/api/flights?lat=${center.lat}&lon=${center.lon}&radius=${radiusEl.value}`;
+          const res = await fetch(url);
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || res.statusText);
+
+          const seen = new Set();
+          for (const f of data.flights) {
+            seen.add(f.icao24);
+            const latlng = [f.lat, f.lon];
+            const popup = `
+              <b>${f.callsign || f.icao24}</b><br/>
+              ${f.originCountry || ""}<br/>
+              Altitude: ${fmtAlt(f.geoAltitude ?? f.baroAltitude)}<br/>
+              Speed: ${fmtSpeed(f.velocity)}<br/>
+              Heading: ${f.heading != null ? Math.round(f.heading) + "°" : "—"}<br/>
+              ${f.onGround ? "<i>on ground</i>" : ""}`;
+            let m = planeMarkers.get(f.icao24);
+            if (!m) {
+              m = L.marker(latlng, { icon: planeIcon(f.heading) }).addTo(map).bindPopup(popup);
+              planeMarkers.set(f.icao24, m);
+            } else {
+              m.setLatLng(latlng);
+              m.setIcon(planeIcon(f.heading));
+              m.setPopupContent(popup);
+            }
+          }
+          // remove markers that are gone
+          for (const [id, m] of planeMarkers) {
+            if (!seen.has(id)) {
+              map.removeLayer(m);
+              planeMarkers.delete(id);
+            }
+          }
+          const t = new Date().toLocaleTimeString();
+          statusEl.textContent = `${data.count} flights nearby · updated ${t}`;
+          renderUsage(data.usage);
+        } catch (err) {
+          statusEl.textContent = "Error: " + err.message;
+        }
+      }
+
+      function scheduleAuto() {
+        if (timer) clearInterval(timer);
+        if (autoEl.checked) timer = setInterval(refresh, 12000);
+      }
+
+      function recenter(fly = true) {
+        updateMe();
+        if (fly) map.setView([center.lat, center.lon], map.getZoom() < 8 ? 9 : map.getZoom());
+        refresh();
+      }
+
+      function locate() {
+        if (!navigator.geolocation) {
+          statusEl.textContent = "Geolocation not supported; using default location.";
+          recenter();
+          return;
+        }
+        statusEl.textContent = "Locating you…";
+        navigator.geolocation.getCurrentPosition(
+          (p) => {
+            center = { lat: p.coords.latitude, lon: p.coords.longitude };
+            recenter();
+          },
+          (err) => {
+            statusEl.textContent = `Location denied (${err.message}). Using default.`;
+            recenter();
+          },
+          { enableHighAccuracy: false, timeout: 8000 }
+        );
+      }
+
+      radiusEl.addEventListener("input", () => {
+        radiusVal.textContent = radiusEl.value;
+        updateMe();
+      });
+      radiusEl.addEventListener("change", refresh);
+      autoEl.addEventListener("change", scheduleAuto);
+      document.getElementById("locate").addEventListener("click", locate);
+
+      initMap();
+      locate();
+      scheduleAuto();
+    </script>
+  </body>
+</html>
