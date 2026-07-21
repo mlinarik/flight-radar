@@ -1,10 +1,16 @@
-import express from "express";
+import rateLimit from 'express-rate-limit';
+
+import helmet from 'helmet';
+const csrf = require('csurf');
+
+const csrfProtection = csrf({ cookie: true });import express from "express";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const app = express();
+app.use(helmet());
 const PORT = process.env.PORT || 3000;
 
 // Optional OpenSky OAuth2 client credentials.
@@ -82,10 +88,19 @@ app.get("/api/usage", (_req, res) => {
 });
 
 // GET /api/flights?lat=..&lon=..&radius=..(km)
-app.get("/api/flights", async (req, res) => {
+app.post("/api/flights", csrfProtection, async (req, res) => {
   const lat = Number(req.query.lat);
+if (lat < -90 || lat > 90) {
+  return res.status(400).json({ error: 'Invalid latitude value' });
+}
   const lon = Number(req.query.lon);
+if (lon < -180 || lon > 180) {
+  return res.status(400).json({ error: 'Invalid longitude value' });
+}
   const radiusKm = Number(req.query.radius) || 100;
+if (radiusKm <= 0) {
+  return res.status(400).json({ error: 'Invalid radius value' });
+}
 
   if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
     return res.status(400).json({ error: "lat and lon are required numbers" });
